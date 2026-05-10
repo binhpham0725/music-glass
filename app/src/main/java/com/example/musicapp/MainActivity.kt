@@ -28,6 +28,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.Editable
@@ -36,10 +37,12 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -61,6 +64,7 @@ import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.StreamInfo
+import com.qmdeve.liquidglass.widget.LiquidGlassView
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -68,6 +72,8 @@ import java.util.Calendar
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.sin
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 
 class MainActivity : Activity() {
 
@@ -98,13 +104,14 @@ class MainActivity : Activity() {
         )
     )
     private val youtubeTracks = mutableListOf<Track>()
+    private val onlineSearchResults = mutableListOf<Track>()
     private val downloadTracks = mutableListOf<Track>()
     private val recentTracks = mutableListOf<Track>()
     private val queue = mutableListOf<Track>()
     private val favoriteUris = linkedSetOf<String>()
     private val playCounts = mutableMapOf<String, Int>()
     private val playlists = linkedMapOf<String, MutableList<String>>(
-        "Yêu thích" to mutableListOf(),
+        FAVORITES_PLAYLIST to mutableListOf(),
         "Nghe gần đây" to mutableListOf(),
         "Tải xuống" to mutableListOf(),
         "Ngủ ngon" to mutableListOf(),
@@ -114,6 +121,9 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var player: MediaPlayer? = null
     private var currentPage = Page.HOME
+    private var renderedPage = Page.HOME
+    private var isBackNavigating = false
+    private val pageHistory = mutableListOf<Page>()
     private var currentSource = Source.ONLINE
     private var currentIndex = 0
     private var userSeeking = false
@@ -127,6 +137,8 @@ class MainActivity : Activity() {
     private var lastOnlineSearchQuery = ""
     private var onlineSearchLoading = false
     private var onlineSearchMessage = "Nhập tên bài hoặc nghệ sĩ rồi bấm Tìm online."
+    private var onlineStatusText: TextView? = null
+    private var pendingSearchRunnable: Runnable? = null
     private val searchHistory = mutableListOf<String>()
     private var autoPlayNext = true
     private var notificationsEnabled = false
@@ -141,6 +153,7 @@ class MainActivity : Activity() {
     private val remoteArtworkCache = mutableMapOf<String, Bitmap>()
 
     private lateinit var rootFrame: FrameLayout
+    private lateinit var liquidGlassSource: FrameLayout
     private lateinit var content: LinearLayout
     private lateinit var miniPlayer: LinearLayout
     private lateinit var bottomNav: LinearLayout
@@ -154,6 +167,8 @@ class MainActivity : Activity() {
     private var mainTimeText: TextView? = null
     private var fullSeekBar: SeekBar? = null
     private var fullTimeText: TextView? = null
+    private var lastBackPressAt = 0L
+    private var backCallback: OnBackInvokedCallback? = null
 
     private val progressTick = object : Runnable {
         override fun run() {
@@ -174,6 +189,7 @@ class MainActivity : Activity() {
         setupMediaNotification()
         configureWindow()
         setContentView(createContentView())
+        registerBackNavigation()
         requestNotificationPermission()
         requestPermissionAndScanDownloads()
         render()
@@ -183,15 +199,55 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(progressTick)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+        }
         mediaSession.release()
         notificationManager.cancel(PLAYBACK_NOTIFICATION_ID)
         releasePlayer(resetUi = false)
         super.onDestroy()
     }
 
+    @Deprecated("Use OnBackInvokedCallback on Android 13+.")
+    override fun onBackPressed() {
+        handleBackNavigation()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleNotificationAction(intent.action)
+    }
+
+    private fun registerBackNavigation() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || backCallback != null) return
+        backCallback = OnBackInvokedCallback { handleBackNavigation() }
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(
+            OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+            backCallback!!
+        )
+    }
+
+    private fun handleBackNavigation() {
+        if (fullPlayerOverlay != null) {
+            hideNowPlaying()
+            return
+        }
+
+        if (pageHistory.isNotEmpty()) {
+            isBackNavigating = true
+            currentPage = pageHistory.removeAt(pageHistory.lastIndex)
+            render()
+            isBackNavigating = false
+            return
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastBackPressAt < 1_600L) {
+            finish()
+        } else {
+            lastBackPressAt = now
+            Toast.makeText(this, "Nhấn Back lần nữa để thoát app.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onRequestPermissionsResult(
@@ -250,16 +306,22 @@ class MainActivity : Activity() {
     }
 
     private fun createContentView(): View {
-        rootFrame = AuroraFrameLayout(this)
+        rootFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        liquidGlassSource = AuroraFrameLayout(this)
+        rootFrame.addView(liquidGlassSource, fullFrameParams())
 
         val scrollView = ScrollView(this).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_NEVER
+            clipToPadding = false
         }
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), statusBarHeight() + dp(12), dp(18), dp(176))
+            setPadding(dp(20), statusBarHeight() + dp(12), dp(20), dp(176))
             setBackgroundColor(Color.TRANSPARENT)
+            clipToPadding = false
         }
         scrollView.addView(content)
         rootFrame.addView(scrollView, fullFrameParams())
@@ -271,7 +333,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            background = roundedDrawable(0x66111117, dp(30), 0x66FFFFFF)
+            background = frostedGlassDrawable(dp(30))
             elevation = dp(14).toFloat()
         }
         rootFrame.addView(bottomNav, bottomNavParams())
@@ -280,9 +342,16 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
+        if (currentPage != renderedPage) {
+            if (!isBackNavigating && pageHistory.lastOrNull() != renderedPage) {
+                pageHistory += renderedPage
+            }
+            renderedPage = currentPage
+        }
         content.removeAllViews()
         mainSeekBar = null
         mainTimeText = null
+        onlineStatusText = null
 
         when (currentPage) {
             Page.HOME -> renderHome()
@@ -399,8 +468,8 @@ class MainActivity : Activity() {
     }
 
     private fun renderLibrary() {
-        content.addView(pageTitle("Thư viện", "Bài hát, playlist, album, nghệ sĩ và file Download"))
-        content.addView(chipScroller(listOf("Bài hát", "Playlist", "Album", "Nghệ sĩ", "Đã tải xuống", "Yêu thích", "Nghe gần đây", "Queue"), libraryMode) {
+        content.addView(pageTitle("Thư viện", "Bài hát, playlist, album, nghệ sĩ và nhạc trong máy"))
+        content.addView(chipScroller(listOf("Bài hát", "Nhạc trong máy", "Playlist", "Album", "Nghệ sĩ", "Đã tải xuống", "Yêu thích", "Nghe gần đây", "Queue"), libraryMode) {
             libraryMode = it
             render()
         }, sectionParams())
@@ -419,6 +488,10 @@ class MainActivity : Activity() {
         }
         if (libraryMode == "Queue") {
             renderQueue()
+            return
+        }
+        if (libraryMode == "Nhạc trong máy") {
+            renderLocalMusic()
             return
         }
 
@@ -454,19 +527,22 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(10), dp(10), dp(10))
-            background = roundedGradient(0x77343A46, 0x5521C4B8, dp(28), 0x66FFFFFF)
+            background = liquidGlassDrawable(dp(28), 0x33111117)
             elevation = dp(14).toFloat()
         }
         val input = EditText(this).apply {
             setText(searchQuery)
             hint = "Nhập tên bài hát, nghệ sĩ, file..."
             setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             textSize = 15f
             setTextColor(Color.WHITE)
             setHintTextColor(0xAAFFFFFF.toInt())
             background = null
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(0, 0, dp(8), 0)
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEARCH) {
                     triggerOnlineSearch(force = true)
@@ -480,6 +556,7 @@ class MainActivity : Activity() {
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                     searchQuery = s?.toString().orEmpty()
                     rebuildSearchResults()
+                    scheduleOnlineSearch(searchQuery)
                 }
                 override fun afterTextChanged(s: Editable?) = Unit
             })
@@ -492,13 +569,18 @@ class MainActivity : Activity() {
         })
         searchBox.addView(iconButton("✕") {
             searchQuery = ""
+            cancelPendingOnlineSearch()
+            onlineSearchResults.clear()
             onlineSearchMessage = "Nhập tên bài hoặc nghệ sĩ rồi bấm Tìm online."
-            render()
+            input.setText("")
+            onlineStatusText?.text = onlineSearchMessage
+            rebuildSearchResults()
         })
         content.addView(searchBox, sectionParams())
         content.addView(glassCard(CARD_GLASS).apply {
             addView(text("Online Music", 16f, true, Color.WHITE))
-            addView(text(onlineSearchMessage, 13f, false, TEXT_MUTED).withTopMargin(2))
+            onlineStatusText = text(onlineSearchMessage, 13f, false, TEXT_MUTED).withTopMargin(2) as TextView
+            addView(onlineStatusText)
         }, tightSectionParams())
 
         content.addView(text("Gợi ý phổ biến", 18f, true, Color.WHITE), sectionParams())
@@ -523,17 +605,50 @@ class MainActivity : Activity() {
 
     private var searchResultsContainer: LinearLayout? = null
 
+    private fun scheduleOnlineSearch(rawQuery: String) {
+        cancelPendingOnlineSearch()
+        val query = rawQuery.trim()
+        if (query.length < 2) {
+            onlineSearchLoading = false
+            onlineSearchResults.clear()
+            onlineSearchMessage = "Nhập ít nhất 2 ký tự để tìm YouTube Music."
+            onlineStatusText?.text = onlineSearchMessage
+            rebuildSearchResults()
+            return
+        }
+        pendingSearchRunnable = Runnable {
+            if (currentPage == Page.SEARCH && searchQuery.trim() == query) {
+                maybeSearchOnline(query)
+                onlineStatusText?.text = onlineSearchMessage
+                rebuildSearchResults()
+            }
+        }
+        handler.postDelayed(pendingSearchRunnable!!, 700L)
+    }
+
+    private fun cancelPendingOnlineSearch() {
+        pendingSearchRunnable?.let { handler.removeCallbacks(it) }
+        pendingSearchRunnable = null
+    }
+
     private fun triggerOnlineSearch(force: Boolean = false) {
         val query = searchQuery.trim()
         if (query.length < 2) {
             onlineSearchMessage = "Nhập ít nhất 2 ký tự để tìm YouTube Music."
-            render()
+            onlineStatusText?.text = onlineSearchMessage
+            rebuildSearchResults()
             return
         }
+        cancelPendingOnlineSearch()
         hideKeyboard()
         if (force) lastOnlineSearchQuery = ""
         maybeSearchOnline(query)
-        if (currentPage == Page.SEARCH) render()
+        if (currentPage == Page.SEARCH && searchResultsContainer == null) {
+            render()
+            return
+        }
+        onlineStatusText?.text = onlineSearchMessage
+        rebuildSearchResults()
     }
 
     private fun hideKeyboard() {
@@ -576,6 +691,7 @@ class MainActivity : Activity() {
         lastOnlineSearchQuery = query
         onlineSearchLoading = true
         onlineSearchMessage = "Đang tìm \"$query\" trên YouTube Music..."
+        onlineStatusText?.text = onlineSearchMessage
         rememberSearch(query)
         Thread {
             val webTracks = runCatching { youtubeApi.search(query) }.getOrElse {
@@ -589,8 +705,16 @@ class MainActivity : Activity() {
                 }
             }
             runOnUiThread {
+                if (searchQuery.trim() != query && currentPage == Page.SEARCH) {
+                    onlineSearchLoading = false
+                    lastOnlineSearchQuery = ""
+                    scheduleOnlineSearch(searchQuery)
+                    return@runOnUiThread
+                }
+                onlineSearchResults.clear()
+                onlineSearchResults += tracks
                 youtubeTracks.removeAll { it.mood == "YouTube Music" }
-                youtubeTracks += tracks
+                youtubeTracks += tracks.take(20)
                 onlineSearchLoading = false
                 onlineSearchMessage = if (tracks.isEmpty()) {
                     "Không tìm thấy kết quả online. Thử từ khóa khác hoặc kiểm tra mạng."
@@ -598,7 +722,8 @@ class MainActivity : Activity() {
                     "Tìm thấy ${tracks.size} bài từ YouTube Music. Bấm bài để phát."
                 }
                 if (currentPage == Page.SEARCH) {
-                    render()
+                    onlineStatusText?.text = onlineSearchMessage
+                    rebuildSearchResults()
                 } else {
                     render()
                 }
@@ -613,7 +738,6 @@ class MainActivity : Activity() {
         val results = if (query.isBlank()) {
             allTracks().take(8)
         } else {
-            maybeSearchOnline(query)
             val localMatches = allTracks().filter {
                 it.title.contains(query, ignoreCase = true) ||
                     it.artist.contains(query, ignoreCase = true) ||
@@ -621,7 +745,7 @@ class MainActivity : Activity() {
                     it.contentType.contains(query, ignoreCase = true) ||
                     it.uri.contains(query, ignoreCase = true)
             }
-            (youtubeTracks + localMatches).distinctBy { it.uri }
+            (onlineSearchResults + localMatches).distinctBy { it.uri }
         }
         if (onlineSearchLoading) {
             container.addView(emptyCard("Đang cập nhật online", "Kết quả YouTube Music sẽ tự hiện ở đây."))
@@ -684,6 +808,7 @@ class MainActivity : Activity() {
         }, tightSectionParams())
         content.addView(settingsRow("Xóa cache", "Xóa kết quả online và lịch sử tìm kiếm") {
             youtubeTracks.clear()
+            onlineSearchResults.clear()
             searchHistory.clear()
             lastOnlineSearchQuery = ""
             saveState()
@@ -717,18 +842,52 @@ class MainActivity : Activity() {
     }
 
     private fun renderPlaylists() {
-        content.addView(actionButton("Tạo playlist mới") {
-            val name = "Playlist mới ${playlists.size + 1}"
-            playlists[name] = mutableListOf()
-            Toast.makeText(this, "Đã tạo $name", Toast.LENGTH_SHORT).show()
-            render()
+        content.addView(actionButton("+ Tạo playlist mới") {
+            showCreatePlaylistDialog(null)
+        }.apply {
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            background = liquidGlassDrawable(dp(24), 0x5520222A)
         }, sectionParams())
         playlists.forEach { (name, uris) ->
             val songs = uris.mapNotNull { uri -> allTracks().firstOrNull { it.uri == uri } }
-            content.addView(libraryGroupRow(name, "${songs.size} bài • chạm để phát", songs.firstOrNull()) {
+            content.addView(playlistManageRow(name, "${songs.size} bài • chạm để phát", songs.firstOrNull()) {
                 songs.firstOrNull()?.let { playTrack(it) }
             }, tightSectionParams())
         }
+    }
+
+    private fun playlistManageRow(
+        name: String,
+        subtitle: String,
+        sample: Track?,
+        action: () -> Unit
+    ): View {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(libraryGroupRow(name, subtitle, sample, action), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(actionButton("Xóa") {
+                deletePlaylist(name)
+            }.apply {
+                textSize = 12f
+                setTextColor(Color.WHITE)
+                background = liquidGlassDrawable(dp(20), 0x663D1118)
+            }, LinearLayout.LayoutParams(dp(72), dp(54)).apply {
+                marginStart = dp(8)
+            })
+        }
+    }
+
+    private fun deletePlaylist(name: String) {
+        if (name == FAVORITES_PLAYLIST) {
+            Toast.makeText(this, "Playlist Yêu thích được giữ lại để lưu nút tim.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        playlists.remove(name)
+        saveState()
+        Toast.makeText(this, "Đã xóa playlist $name.", Toast.LENGTH_SHORT).show()
+        render()
     }
 
     private fun renderQueue() {
@@ -743,6 +902,41 @@ class MainActivity : Activity() {
         queue.forEach { track ->
             content.addView(trackRow(track, showFavorite = true, showRemoveQueue = true), tightSectionParams())
         }
+    }
+
+    private fun renderLocalMusic() {
+        content.addView(actionButton("Quét lại nhạc trong máy") {
+            requestPermissionAndScanDownloads(force = true)
+        }.apply {
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            background = liquidGlassDrawable(dp(24), 0x5520222A)
+        }, sectionParams())
+
+        if (downloadTracks.isEmpty()) {
+            content.addView(emptyCard("Chưa thấy nhạc trong máy", "Bấm Quét lại nhạc trong máy để đọc các file âm thanh trên thiết bị."))
+            return
+        }
+
+        content.addView(actionButton("Xóa danh sách nhạc đã tải khỏi app") {
+            deleteDownloadedMusicList()
+        }.apply {
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            background = liquidGlassDrawable(dp(24), 0x663D1118)
+        }, tightSectionParams())
+
+        downloadTracks.forEach { track ->
+            content.addView(trackRow(track, showFavorite = true), tightSectionParams())
+        }
+    }
+
+    private fun deleteDownloadedMusicList() {
+        downloadTracks.clear()
+        playlists["Tải xuống"]?.clear()
+        saveState()
+        Toast.makeText(this, "Đã xóa danh sách nhạc đã tải khỏi app.", Toast.LENGTH_SHORT).show()
+        render()
     }
 
     private fun addQuickGroup(title: String, tracks: List<Track>) {
@@ -817,7 +1011,6 @@ class MainActivity : Activity() {
             labels.addView(text("Trending", 12f, true, 0xCCFFFFFF.toInt()))
             labels.addView(text(track.title, 17f, true, Color.WHITE).withTopMargin(2))
             labels.addView(text(track.artist, 13f, false, 0xDDFFFFFF.toInt()).withTopMargin(2))
-            labels.addView(pillText(track.format).withTopMargin(8))
             addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
     }
@@ -877,7 +1070,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun replayCard(track: Track): LinearLayout {
+    private fun replayCard(track: Track): View {
         return glassCard(CARD_GLASS).apply {
             setOnClickListener { playTrack(track) }
             val artBox = artworkBox(dp(104))
@@ -891,12 +1084,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun quickRow(track: Track): LinearLayout {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+    private fun quickRow(track: Track): View {
+        return liquidGlassPanel(dp(22), LinearLayout.HORIZONTAL).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(8), dp(8), dp(8))
-            background = roundedDrawable(CARD_GLASS, dp(22), 0x33FFFFFF)
             elevation = dp(5).toFloat()
             setOnClickListener { playTrack(track) }
 
@@ -923,13 +1114,11 @@ class MainActivity : Activity() {
         track: Track,
         showFavorite: Boolean,
         showRemoveQueue: Boolean = false
-    ): LinearLayout {
+    ): View {
         val selected = currentTrack()?.uri == track.uri
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        return liquidGlassPanel(dp(22), LinearLayout.HORIZONTAL, if (selected) SELECTED else CARD_GLASS).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(10), dp(10), dp(10))
-            background = roundedDrawable(if (selected) SELECTED else CARD_GLASS, dp(22), 0x33FFFFFF)
             elevation = if (selected) dp(8).toFloat() else dp(4).toFloat()
             setOnClickListener { playTrack(track) }
 
@@ -971,13 +1160,15 @@ class MainActivity : Activity() {
         subtitle: String,
         sample: Track?,
         action: (() -> Unit)? = null
-    ): LinearLayout {
+    ): View {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedDrawable(CARD_GLASS, dp(22), 0x33FFFFFF)
+            background = frostedGlassDrawable(dp(22))
             elevation = dp(4).toFloat()
+            isClickable = true
+            isFocusable = true
             setOnClickListener {
                 if (action != null) {
                     action()
@@ -998,14 +1189,18 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(12), 0, 0, 0)
             }
-            labels.addView(text(title, 16f, true, Color.WHITE))
-            labels.addView(text(subtitle, 13f, false, TEXT_MUTED))
+            labels.addView(text(title.ifBlank { "Không rõ" }, 16f, true, Color.WHITE).apply {
+                maxLines = 1
+            })
+            labels.addView(text(subtitle, 13f, false, 0xDDE9EEF2.toInt()).apply {
+                maxLines = 1
+            })
             addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(text("›", 28f, true, PRIMARY))
+            addView(text(">", 22f, true, Color.WHITE))
         }
     }
 
-    private fun showNowPlaying() {
+    private fun showNowPlaying(expandFromMini: Boolean = false) {
         val track = currentTrack() ?: return
         fullPlayerOverlay?.let { rootFrame.removeView(it) }
         miniPlayer.visibility = View.GONE
@@ -1027,20 +1222,18 @@ class MainActivity : Activity() {
         }
         scroll.addView(column)
         overlay.addView(scroll, fullFrameParams())
+        attachNowPlayingSwipe(scroll, overlay)
 
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        top.addView(fullIconButton("‹") { hideNowPlaying() })
+        top.addView(fullIconButton("‹") { collapseNowPlaying(animated = true) })
         val nowPlayingTitle = text("Now Playing", 18f, true, Color.WHITE).apply {
             gravity = Gravity.CENTER
         }
         top.addView(nowPlayingTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        top.addView(fullIconButton("⋯") {
-            addToQueue(track)
-            Toast.makeText(this@MainActivity, "Đã thêm vào phát tiếp theo", Toast.LENGTH_SHORT).show()
-        })
+        top.addView(fullIconButton("...") { showNowPlayingOptions(track) })
         column.addView(top, sectionParams())
 
         val artBox = nowPlayingArtworkCard(track)
@@ -1066,21 +1259,6 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(0, dp(12), 0, dp(8))
         }
-        controls.addView(fullIconButton(if (shuffleEnabled) "🔀" else "↝") {
-            shuffleEnabled = !shuffleEnabled
-            showNowPlaying()
-        })
-        controls.addView(fullIconButton("⏮") { previousTrack() })
-        controls.addView(primaryActionButton(if (playbackState == PlaybackState.PLAYING) "Tạm dừng" else "Phát") { togglePlayback() }, LinearLayout.LayoutParams(dp(110), dp(48)).apply {
-            leftMargin = dp(4)
-            rightMargin = dp(4)
-        })
-        controls.addView(fullIconButton("⏭") { nextTrack() })
-        controls.addView(fullIconButton(if (repeatEnabled) "🔁" else "↻") {
-            repeatEnabled = !repeatEnabled
-            showNowPlaying()
-        })
-        controls.removeAllViews()
         controls.addView(controlButton(if (shuffleEnabled) "Mix On" else "Mix", weight = 0.95f) {
             shuffleEnabled = !shuffleEnabled
             showNowPlaying()
@@ -1099,9 +1277,8 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
         }
         actions.addView(glassActionButton(if (favoriteUris.contains(track.uri)) "♥ Yêu thích" else "♡ Yêu thích") { toggleFavorite(track) }, weightedButtonParams())
-        actions.addView(glassActionButton("＋ Playlist") {
-            addToDefaultPlaylist(track)
-            Toast.makeText(this@MainActivity, "Đã thêm vào Chill", Toast.LENGTH_SHORT).show()
+        actions.addView(glassActionButton("+ Playlist") {
+            showPlaylistPicker(track)
         }, weightedButtonParams())
         column.addView(actions)
 
@@ -1112,7 +1289,81 @@ class MainActivity : Activity() {
 
         fullPlayerOverlay = overlay
         rootFrame.addView(overlay, fullFrameParams())
+        if (expandFromMini) {
+            overlay.alpha = 0.65f
+            overlay.scaleX = 0.88f
+            overlay.scaleY = 0.18f
+            overlay.translationY = rootFrame.height * 0.74f
+            overlay.pivotX = rootFrame.width / 2f
+            overlay.pivotY = rootFrame.height.toFloat()
+            overlay.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .translationY(0f)
+                .setDuration(260L)
+                .setInterpolator(AccelerateDecelerateInterpolator())
+                .start()
+        }
         updateProgressViews()
+    }
+
+    private fun attachNowPlayingSwipe(scroll: ScrollView, overlay: View) {
+        var startY = 0f
+        var dragging = false
+        var canDragFromHandle = false
+        val threshold = dp(88).toFloat()
+
+        scroll.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startY = event.rawY
+                    dragging = false
+                    canDragFromHandle = scroll.scrollY <= 0 && event.y <= dp(124)
+                    overlay.animate().cancel()
+                    false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val deltaY = event.rawY - startY
+                    if (canDragFromHandle && scroll.scrollY <= 0 && deltaY > dp(18)) {
+                        dragging = true
+                        val offset = deltaY * 0.42f
+                        overlay.translationY = offset
+                        val progress = (offset / dp(260)).coerceIn(0f, 1f)
+                        overlay.scaleX = 1f - progress * 0.08f
+                        overlay.scaleY = 1f - progress * 0.08f
+                        overlay.alpha = 1f - progress * 0.22f
+                        true
+                    } else {
+                        false
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        if (overlay.translationY > threshold) {
+                            collapseNowPlaying(animated = true)
+                        } else {
+                            restoreNowPlayingPosition(overlay)
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun restoreNowPlayingPosition(overlay: View) {
+        overlay.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .translationY(0f)
+            .setDuration(170L)
+            .setInterpolator(AccelerateDecelerateInterpolator())
+            .start()
     }
 
     private fun nowPlayingArtworkCard(track: Track): FrameLayout {
@@ -1152,6 +1403,43 @@ class MainActivity : Activity() {
         render()
     }
 
+    private fun collapseNowPlaying(animated: Boolean) {
+        val overlay = fullPlayerOverlay
+        if (overlay == null || !animated) {
+            hideNowPlaying()
+            return
+        }
+
+        miniPlayer.visibility = View.VISIBLE
+        miniPlayer.alpha = 0f
+        miniPlayer.translationY = dp(24).toFloat()
+        bottomNav.visibility = View.VISIBLE
+        renderMiniPlayer()
+
+        overlay.pivotX = rootFrame.width / 2f
+        overlay.pivotY = rootFrame.height.toFloat()
+        overlay.animate()
+            .alpha(0f)
+            .scaleX(0.88f)
+            .scaleY(0.16f)
+            .translationY(rootFrame.height * 0.74f)
+            .setDuration(240L)
+            .setInterpolator(AccelerateDecelerateInterpolator())
+            .withEndAction {
+                fullPlayerOverlay?.let { rootFrame.removeView(it) }
+                fullPlayerOverlay = null
+                fullSeekBar = null
+                fullTimeText = null
+                miniPlayer.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(160L)
+                    .setInterpolator(AccelerateDecelerateInterpolator())
+                    .start()
+            }
+            .start()
+    }
+
     private fun renderMiniPlayer() {
         val track = currentTrack()
         val shouldShow = track != null && playbackState != PlaybackState.IDLE
@@ -1159,7 +1447,7 @@ class MainActivity : Activity() {
         if (track == null || !shouldShow) return
         miniTitle.text = track.title
         miniArtist.text = track.artist
-        miniPlayButton.text = if (playbackState == PlaybackState.PLAYING) "⏸" else "▶"
+        miniPlayButton.text = if (playbackState == PlaybackState.PLAYING) "II" else ">"
         loadArtwork(miniArtwork, null, track)
     }
 
@@ -1178,9 +1466,9 @@ class MainActivity : Activity() {
             button.textSize = 11f
             button.setTextColor(if (currentPage == page) Color.WHITE else 0xB3FFFFFF.toInt())
             button.background = if (currentPage == page) {
-                roundedGradient(PRIMARY_DARK, ACCENT, dp(24), 0x66FFFFFF)
+                roundedGradient(0xCC285C62.toInt(), 0xCCE45686.toInt(), dp(24), 0xCCFFFFFF.toInt())
             } else {
-                roundedDrawable(0x11FFFFFF, dp(24), 0x00FFFFFF)
+                roundedDrawable(0x6620222A, dp(24), 0x22FFFFFF)
             }
             bottomNav.addView(button, LinearLayout.LayoutParams(0, dp(52), 1f).apply {
                 marginEnd = dp(4)
@@ -1201,10 +1489,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(10), dp(10), dp(10))
-            background = roundedDrawable(0x77111117, dp(28), 0x66FFFFFF)
+            background = frostedGlassDrawable(dp(28))
             elevation = dp(12).toFloat()
             visibility = View.GONE
-            setOnClickListener { showNowPlaying() }
+            setOnClickListener { showNowPlaying(expandFromMini = true) }
 
             miniArtwork = ImageView(this@MainActivity).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
@@ -1222,9 +1510,9 @@ class MainActivity : Activity() {
             labels.addView(miniArtist.withTopMargin(1))
             addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-            miniPlayButton = miniControlButton("▶") { togglePlayback() }
+            miniPlayButton = miniControlButton(">") { togglePlayback() }
             addView(miniPlayButton, LinearLayout.LayoutParams(dp(42), dp(42)))
-            addView(miniControlButton("⏭") { nextTrack() }, LinearLayout.LayoutParams(dp(42), dp(42)))
+            addView(miniControlButton(">>") { nextTrack() }, LinearLayout.LayoutParams(dp(42), dp(42)))
         }
     }
 
@@ -1440,12 +1728,12 @@ class MainActivity : Activity() {
         audioQuality = preferences.getString(KEY_QUALITY, audioQuality) ?: audioQuality
         youtubeAccountName = preferences.getString(KEY_YOUTUBE_ACCOUNT, "") ?: ""
         youtubeConnected = preferences.getBoolean(KEY_YOUTUBE_CONNECTED, false)
-        playlists["Yﾃｪu thﾃｭch"]?.apply {
+        restorePlaylistState()
+        playlists[FAVORITES_PLAYLIST]?.apply {
             clear()
             addAll(favoriteUris)
         }
     }
-
     private fun saveState() {
         preferences.edit()
             .putStringSet(KEY_FAVORITES, favoriteUris)
@@ -1456,19 +1744,53 @@ class MainActivity : Activity() {
             .putString(KEY_QUALITY, audioQuality)
             .putString(KEY_YOUTUBE_ACCOUNT, youtubeAccountName)
             .putBoolean(KEY_YOUTUBE_CONNECTED, youtubeConnected)
+            .putString(KEY_PLAYLISTS, playlistStateJson())
             .apply()
+    }
+
+    private fun restorePlaylistState() {
+        val raw = preferences.getString(KEY_PLAYLISTS, null) ?: return
+        runCatching {
+            val json = JSONObject(raw)
+            json.keys().forEach { name ->
+                val items = json.optJSONArray(name) ?: JSONArray()
+                val list = playlists.getOrPut(name) { mutableListOf() }
+                list.clear()
+                for (index in 0 until items.length()) {
+                    items.optString(index).takeIf { it.isNotBlank() }?.let { list += it }
+                }
+            }
+        }.onFailure {
+            Log.e(TAG, "Failed to restore playlists: ${it.message}", it)
+        }
+    }
+
+    private fun playlistStateJson(): String {
+        val json = JSONObject()
+        playlists.forEach { (name, uris) ->
+            json.put(name, JSONArray().apply {
+                uris.distinct().forEach { put(it) }
+            })
+        }
+        return json.toString()
     }
 
     private fun toggleFavorite(track: Track) {
         if (favoriteUris.contains(track.uri)) {
             favoriteUris.remove(track.uri)
-            playlists["Yêu thích"]?.remove(track.uri)
+            playlists[FAVORITES_PLAYLIST]?.remove(track.uri)
         } else {
             favoriteUris.add(track.uri)
-            playlists["Yêu thích"]?.add(track.uri)
+            playlists.getOrPut(FAVORITES_PLAYLIST) { mutableListOf() }.apply {
+                if (!contains(track.uri)) add(track.uri)
+            }
         }
         saveState()
-        render()
+        if (fullPlayerOverlay != null) {
+            showNowPlaying()
+        } else {
+            render()
+        }
     }
 
     private fun addToQueue(track: Track) {
@@ -1483,6 +1805,160 @@ class MainActivity : Activity() {
         playlists["Chill"]?.let {
             if (!it.contains(track.uri)) it += track.uri
         }
+    }
+
+    private fun showPlaylistPicker(track: Track) {
+        val playlistNames = playlists.keys.toMutableList()
+        val createLabel = "+ Tạo playlist mới"
+        val items = (playlistNames + createLabel).toTypedArray()
+
+        showGlassOptionsDialog("Thêm vào playlist", items) { which ->
+            if (which == playlistNames.size) {
+                    showCreatePlaylistDialog(track)
+            } else {
+                addTrackToPlaylist(track, playlistNames[which])
+            }
+        }
+    }
+
+    private fun showCreatePlaylistDialog(track: Track?) {
+        val input = EditText(this).apply {
+            hint = "Tên playlist"
+            setSingleLine(true)
+            setText("Playlist mới ${playlists.size + 1}")
+            selectAll()
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Tạo playlist mới")
+            .setView(input)
+            .setPositiveButton("Tạo") { _, _ ->
+                val name = input.text?.toString()?.trim().orEmpty()
+                if (name.isBlank()) {
+                    Toast.makeText(this, "Tên playlist không được để trống.", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                playlists.getOrPut(name) { mutableListOf() }
+                if (track != null) {
+                    addTrackToPlaylist(track, name)
+                } else {
+                    saveState()
+                    Toast.makeText(this, "Đã tạo playlist $name.", Toast.LENGTH_SHORT).show()
+                    render()
+                }
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+        styleDialogWindow(dialog)
+    }
+
+    private fun addTrackToPlaylist(track: Track, playlistName: String) {
+        val list = playlists.getOrPut(playlistName) { mutableListOf() }
+        if (list.contains(track.uri)) {
+            Toast.makeText(this, "Bài này đã có trong $playlistName.", Toast.LENGTH_SHORT).show()
+        } else {
+            list += track.uri
+            Toast.makeText(this, "Đã thêm vào $playlistName.", Toast.LENGTH_SHORT).show()
+        }
+        if (playlistName == FAVORITES_PLAYLIST) {
+            favoriteUris.add(track.uri)
+        }
+        saveState()
+        if (currentPage == Page.LIBRARY && libraryMode == "Playlist") render()
+    }
+
+    private fun showNowPlayingOptions(track: Track) {
+        val items = arrayOf(
+            "Thay đổi chất lượng nhạc",
+            "Thêm vào hàng đợi",
+            "Tải bài hát",
+            "Đổi màu giao diện",
+            "Thêm vào playlist",
+            if (favoriteUris.contains(track.uri)) "Bỏ yêu thích" else "Thêm vào yêu thích"
+        )
+
+        showGlassOptionsDialog(track.title, items) { which ->
+            when (which) {
+                0 -> showQualityPicker()
+                1 -> addToQueue(track)
+                2 -> Toast.makeText(this, "Tải bài hát sẽ được thêm ở bản tiếp theo.", Toast.LENGTH_SHORT).show()
+                3 -> cycleThemeMode()
+                4 -> showPlaylistPicker(track)
+                5 -> toggleFavorite(track)
+            }
+        }
+    }
+
+    private fun showQualityPicker() {
+        val qualities = arrayOf("Tự động", "Ưu tiên cao", "Tiết kiệm dữ liệu")
+        showGlassOptionsDialog("Chất lượng nhạc", qualities) { which ->
+                audioQuality = qualities[which]
+                saveState()
+                Toast.makeText(this, "Chất lượng: $audioQuality", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showGlassOptionsDialog(title: String, items: Array<String>, onItem: (Int) -> Unit) {
+        lateinit var dialog: AlertDialog
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(16), dp(18), dp(12))
+            background = dialogGlassDrawable(dp(28))
+        }
+        panel.addView(text(title, 20f, true, Color.WHITE).apply {
+            maxLines = 2
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(10)
+        })
+
+        items.forEachIndexed { index, item ->
+            val row = TextView(this).apply {
+                text = item
+                textSize = 18f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER_VERTICAL
+                includeFontPadding = false
+                setPadding(dp(14), 0, dp(14), 0)
+                background = liquidGlassDrawable(dp(18), 0x4420222A)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    dialog.dismiss()
+                    onItem(index)
+                }
+            }
+            panel.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54)).apply {
+                topMargin = dp(8)
+            })
+        }
+
+        val scroll = ScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(panel)
+        }
+
+        dialog = AlertDialog.Builder(this)
+            .setView(scroll)
+            .create()
+        dialog.setOnShowListener { styleDialogWindow(dialog) }
+        dialog.show()
+    }
+
+    private fun styleDialogWindow(dialog: AlertDialog) {
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dialog.window?.setDimAmount(0.58f)
+    }
+
+    private fun cycleThemeMode() {
+        themeMode = when (themeMode) {
+            "Glass tối" -> "OLED tối"
+            "OLED tối" -> "Glass sáng"
+            else -> "Glass tối"
+        }
+        saveState()
+        liquidGlassSource.invalidate()
+        fullPlayerOverlay?.invalidate()
+        Toast.makeText(this, "Giao diện: $themeMode", Toast.LENGTH_SHORT).show()
     }
 
     private fun refreshPlaybackUi() {
@@ -1612,7 +2088,7 @@ class MainActivity : Activity() {
         )
 
         val notification = Notification.Builder(this, PLAYBACK_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_stat_music_glass)
             .setContentTitle(track.title)
             .setContentText(track.artist)
             .setLargeIcon(notificationArtwork(track))
@@ -1793,6 +2269,7 @@ class MainActivity : Activity() {
 
     private fun libraryTracks(): List<Track> {
         var tracks = when (libraryMode) {
+            "Nhạc trong máy" -> downloadTracks
             "Đã tải xuống" -> downloadTracks
             "Yêu thích" -> allTracks().filter { favoriteUris.contains(it.uri) }
             "Nghe gần đây" -> recentTracks
@@ -1936,7 +2413,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
         }
         items.forEach { value ->
-            row.addView(chip(value, selected == value) { onClick(value) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply {
+            row.addView(chip(value, selected == value) { onClick(value) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)).apply {
                 marginEnd = dp(8)
             })
         }
@@ -1950,6 +2427,8 @@ class MainActivity : Activity() {
     private fun chip(label: String, active: Boolean, action: () -> Unit): Button {
         return actionButton(label, action).apply {
             textSize = 13.5f
+            maxLines = 1
+            setPadding(dp(14), 0, dp(14), 0)
             setTextColor(if (active) Color.WHITE else 0xDDFFFFFF.toInt())
             background = if (active) {
                 roundedGradient(PRIMARY_DARK, PRIMARY, dp(22), 0x55FFFFFF)
@@ -1959,33 +2438,63 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun settingsRow(title: String, subtitle: String): LinearLayout {
+    private fun settingsRow(title: String, subtitle: String): LiquidGlassPanel {
         return glassCard(CARD_GLASS).apply {
             addView(text(title, 16f, true, Color.WHITE))
             addView(text(subtitle, 13f, false, TEXT_MUTED).withTopMargin(2))
         }
     }
 
-    private fun settingsRow(title: String, subtitle: String, action: () -> Unit): LinearLayout {
+    private fun settingsRow(title: String, subtitle: String, action: () -> Unit): LiquidGlassPanel {
         return settingsRow(title, subtitle).apply {
             setOnClickListener { action() }
             addView(text("Chạm để thay đổi", 11f, false, PRIMARY).withTopMargin(6))
         }
     }
 
-    private fun emptyCard(title: String, subtitle: String): LinearLayout {
+    private fun emptyCard(title: String, subtitle: String): LiquidGlassPanel {
         return glassCard(CARD_GLASS).apply {
             addView(text(title, 16f, true, Color.WHITE))
             addView(text(subtitle, 13f, false, TEXT_MUTED).withTopMargin(2))
         }
     }
 
-    private fun glassCard(color: Int): LinearLayout {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+    private fun glassCard(color: Int): LiquidGlassPanel {
+        return liquidGlassPanel(dp(28), LinearLayout.VERTICAL, color).apply {
             setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = roundedDrawable(color, dp(28), 0x55FFFFFF)
             elevation = dp(10).toFloat()
+        }
+    }
+
+    private fun liquidGlassPanel(
+        radius: Int,
+        orientation: Int,
+        fallbackColor: Int = CARD_GLASS
+    ): LiquidGlassPanel {
+        return LiquidGlassPanel(this, radius, fallbackColor).apply {
+            this.orientation = orientation
+            bindToLiquidSource()
+        }
+    }
+
+    private fun liquidGlassButton(
+        label: String,
+        radius: Int,
+        sizeSp: Float,
+        textColor: Int = Color.WHITE,
+        action: () -> Unit
+    ): Button {
+        return actionButton(label, action).apply {
+            textSize = sizeSp
+            setTextColor(textColor)
+            gravity = Gravity.CENTER
+            minimumHeight = dp(42)
+            minimumWidth = dp(42)
+            maxLines = 1
+            includeFontPadding = false
+            setPadding(dp(8), 0, dp(8), dp(1))
+            background = liquidGlassDrawable(radius, 0x12111117)
+            elevation = dp(8).toFloat()
         }
     }
 
@@ -2035,12 +2544,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun glassActionButton(label: String, action: () -> Unit): Button {
-        return actionButton(label, action).apply {
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            background = roundedDrawable(0x26FFFFFF, dp(22), 0x33FFFFFF)
-        }
+    private fun glassActionButton(label: String, action: () -> Unit): View {
+        return liquidGlassButton(label, dp(22), 14f, Color.WHITE, action)
     }
 
     private fun controlButton(
@@ -2048,18 +2553,11 @@ class MainActivity : Activity() {
         primary: Boolean = false,
         weight: Float = 1f,
         action: () -> Unit
-    ): Button {
-        return actionButton(label, action).apply {
-            textSize = if (primary) 13.5f else 11.5f
-            setTextColor(Color.WHITE)
-            background = if (primary) {
-                roundedGradient(PRIMARY_DARK, ACCENT, dp(24), 0x77FFFFFF)
-            } else {
-                roundedDrawable(0x33FFFFFF, dp(24), 0x55FFFFFF)
-            }
+    ): View {
+        return liquidGlassButton(label, dp(24), if (primary) 13f else 11f, Color.WHITE, action).apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(48), weight).apply {
-                marginStart = dp(3)
-                marginEnd = dp(3)
+                marginStart = dp(2)
+                marginEnd = dp(2)
             }
         }
     }
@@ -2067,8 +2565,11 @@ class MainActivity : Activity() {
     private fun rowIconButton(label: String, action: () -> Unit): Button {
         return actionButton(label, action).apply {
             textSize = 15f
-            setTextColor(if (label == "♥") ACCENT else PRIMARY_DARK)
-            background = roundedGradient(0x5521C4B8, 0x33FFFFFF, dp(22), 0x55FFFFFF)
+            setTextColor(if (label == "♥") ACCENT else Color.WHITE)
+            background = liquidGlassDrawable(dp(22), 0x44FFFFFF)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                marginStart = dp(4)
+            }
         }
     }
 
@@ -2099,9 +2600,10 @@ class MainActivity : Activity() {
 
     private fun miniControlButton(label: String, action: () -> Unit): Button {
         return actionButton(label, action).apply {
-            textSize = 17f
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            background = roundedDrawable(0x22FFFFFF, dp(22), 0x33FFFFFF)
+            background = liquidGlassDrawable(dp(22), 0x5520222A)
         }
     }
 
@@ -2120,6 +2622,36 @@ class MainActivity : Activity() {
         ).apply {
             cornerRadius = radius.toFloat()
             setStroke(dp(1), stroke)
+        }
+    }
+
+    private fun liquidGlassDrawable(radius: Int, base: Int): GradientDrawable {
+        return GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(0x30FFFFFF, 0x14FFFFFF, base and 0x33FFFFFF, 0x10FFFFFF)
+        ).apply {
+            cornerRadius = radius.toFloat()
+            setStroke(dp(2), 0xF2FFFFFF.toInt())
+        }
+    }
+
+    private fun frostedGlassDrawable(radius: Int): GradientDrawable {
+        return GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(0xE0181A20.toInt(), 0xD012141A.toInt(), 0xC4142A2E.toInt())
+        ).apply {
+            cornerRadius = radius.toFloat()
+            setStroke(dp(1), 0xAAFFFFFF.toInt())
+        }
+    }
+
+    private fun dialogGlassDrawable(radius: Int): GradientDrawable {
+        return GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(0xF020222A.toInt(), 0xEA111318.toInt(), 0xE41B3033.toInt())
+        ).apply {
+            cornerRadius = radius.toFloat()
+            setStroke(dp(2), 0xE6FFFFFF.toInt())
         }
     }
 
@@ -2319,12 +2851,100 @@ class MainActivity : Activity() {
             paint.shader = null
             paint.alpha = 255
 
-            paint.color = 0x5518213A
-            canvas.drawCircle(viewWidth * 0.86f, viewHeight * 0.06f, viewWidth * 0.36f, paint)
-            paint.color = 0x66B01242
-            canvas.drawCircle(viewWidth * 0.05f, viewHeight * 0.38f, viewWidth * 0.34f, paint)
-            paint.color = 0x5506AFA8
-            canvas.drawCircle(viewWidth * 0.84f, viewHeight * 0.82f, viewWidth * 0.48f, paint)
+            paint.color = 0x4418213A
+            canvas.drawCircle(viewWidth * 0.70f, viewHeight * 0.14f, viewWidth * 0.24f, paint)
+            paint.color = 0x44B01242
+            canvas.drawCircle(viewWidth * 0.18f, viewHeight * 0.40f, viewWidth * 0.26f, paint)
+            paint.color = 0x4406AFA8
+            canvas.drawCircle(viewWidth * 0.72f, viewHeight * 0.78f, viewWidth * 0.27f, paint)
+        }
+    }
+
+    private inner class LiquidGlassPanel(
+        context: android.content.Context,
+        private val radius: Int,
+        fallbackColor: Int
+    ) : FrameLayout(context) {
+        private val glass = LiquidGlassView(context)
+        private val contentLayer = LinearLayout(context)
+        private var redirectAdds = false
+        private var contentReady = false
+
+        var orientation: Int
+            get() = contentLayer.orientation
+            set(value) {
+                contentLayer.orientation = value
+            }
+
+        var gravity: Int
+            get() = contentLayer.gravity
+            set(value) {
+                contentLayer.gravity = value
+            }
+
+        init {
+            clipToPadding = false
+            clipChildren = false
+            background = liquidGlassDrawable(radius, fallbackColor)
+
+            glass.setCornerRadius(radius.toFloat())
+            glass.setRefractionHeight(dp(18).toFloat())
+            glass.setRefractionOffset(dp(64).toFloat())
+            glass.setBlurRadius(8f)
+            glass.setDispersion(0.72f)
+            glass.setTintAlpha(0.03f)
+            glass.setTouchEffectEnabled(false)
+            glass.isClickable = false
+            glass.isFocusable = false
+            glass.isEnabled = false
+            glass.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+
+            contentLayer.orientation = LinearLayout.VERTICAL
+            contentLayer.clipToPadding = false
+            contentLayer.clipChildren = false
+            contentLayer.isClickable = false
+            contentLayer.isFocusable = false
+
+            super.addView(glass, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            super.addView(contentLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            contentReady = true
+            redirectAdds = true
+        }
+
+        fun bindToLiquidSource() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                post { glass.bind(liquidGlassSource) }
+            } else {
+                glass.visibility = View.GONE
+            }
+        }
+
+        override fun setPadding(left: Int, top: Int, right: Int, bottom: Int) {
+            if (contentReady) {
+                contentLayer.setPadding(left, top, right, bottom)
+            } else {
+                super.setPadding(left, top, right, bottom)
+            }
+        }
+
+        override fun addView(child: View?, index: Int, params: ViewGroup.LayoutParams?) {
+            if (!redirectAdds || child === glass || child === contentLayer) {
+                super.addView(child, index, params)
+                return
+            }
+            val linearParams = when (params) {
+                is LinearLayout.LayoutParams -> params
+                null -> LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                else -> LinearLayout.LayoutParams(params.width, params.height)
+            }
+            if (index >= 0) {
+                contentLayer.addView(child, index, linearParams)
+            } else {
+                contentLayer.addView(child, linearParams)
+            }
         }
     }
 
@@ -2619,6 +3239,8 @@ class MainActivity : Activity() {
         const val KEY_QUALITY = "quality"
         const val KEY_YOUTUBE_ACCOUNT = "youtube_account"
         const val KEY_YOUTUBE_CONNECTED = "youtube_connected"
+        const val KEY_PLAYLISTS = "playlists"
+        const val FAVORITES_PLAYLIST = "Yêu thích"
         const val ARTWORK_IMAGE_TAG = "artwork_image"
         const val ARTWORK_LETTER_TAG = "artwork_letter"
         val ALBUM_ART_URI: Uri = Uri.parse("content://media/external/audio/albumart")
@@ -2634,3 +3256,4 @@ class MainActivity : Activity() {
         const val ACCENT = 0xFFFF4E7A.toInt()
     }
 }
+

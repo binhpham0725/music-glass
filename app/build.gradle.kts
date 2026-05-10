@@ -40,6 +40,7 @@ android {
 
 dependencies {
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.0")
+    implementation("com.qmdeve.liquidglass:core:1.0.3")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
